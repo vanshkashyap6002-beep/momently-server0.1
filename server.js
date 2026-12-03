@@ -90,6 +90,7 @@ app.use("/api/orders", ordersRoutes);
 app.use("/api/media", mediaRoutes);
 app.use("/api/payment", paymentRoutes);
 app.use("/api/memory", memoryRoutes);
+app.use("/api/admin/coupons", require("./routes/coupons.routes"));
 app.use("/api/admin", adminRoutes);
 app.use("/api/profile", profileRoutes);
 
