@@ -51,12 +51,12 @@ async function save(req, res, next) {
       await client.query(`UPDATE coupon_campaigns SET ${commands[body.action]}, revision=revision+1 WHERE id=$1`, [id]);
     } else {
       const { code, ids } = campaign(body);
-      const args = [id, code, body.percent, body.startsAt, body.endsAt];
+      const args = [id, code, body.percent, body.startsAt, body.endsAt, body.autoApply === true];
       if (req.params.id) {
-        await client.query("UPDATE coupon_campaigns SET code=$2,percent=$3,starts_at=$4,ends_at=$5,revision=revision+1 WHERE id=$1", args);
+        await client.query("UPDATE coupon_campaigns SET code=$2,percent=$3,starts_at=$4,ends_at=$5,auto_apply=$6,revision=revision+1 WHERE id=$1", args);
         await client.query("DELETE FROM coupon_templates WHERE coupon_id=$1", [id]);
       } else {
-        await client.query("INSERT INTO coupon_campaigns(id,code,percent,starts_at,ends_at) VALUES($1,$2,$3,$4,$5)", args);
+        await client.query("INSERT INTO coupon_campaigns(id,code,percent,starts_at,ends_at,auto_apply) VALUES($1,$2,$3,$4,$5,$6)", args);
       }
       await client.query("INSERT INTO coupon_templates(coupon_id,template_id) SELECT $1,unnest($2::text[])", [id, ids]);
     }

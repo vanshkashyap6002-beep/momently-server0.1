@@ -25,6 +25,39 @@ function publicPayment(order, razorpayOrder) {
   };
 }
 
+const {quoteOrder, lockedPaise} = require("../lib/couponPricing");
+
+router.post("/quote", requireCustomer, async (req, res, next) => {
+  const {orderId, code} = req.body || {};
+  if (!isNonEmptyString(orderId,128) || (code !== undefined &&
+      (typeof code !== "string" || !/^[A-Z0-9][A-Z0-9_-]{2,31}$/i.test(code.trim())))) {
+    return res.status(400).json({error:"Enter a valid order and coupon code."});
+  }
+  if (code && !checkRateLimit("coupon:"+req.user.id,30,10*60*1000)) {
+    return res.status(429).json({error:"Too many coupon attempts. Try again later."});
+  }
+  let client;
+  try {
+    client = await db.pool.connect();
+    await client.query("BEGIN");
+    const {rows:[order]} = await client.query("SELECT * FROM orders WHERE id=$1 AND user_id=$2 FOR UPDATE",[orderId,req.user.id]);
+    if (!order || order.payment_status==="PAID" || order.status!=="PENDING") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({error:"This order is unavailable for checkout."});
+    }
+    const requested = code?.trim().toUpperCase();
+    const quote = await quoteOrder(client,order,requested);
+    if (requested && !quote.locked && !quote.message) {
+      await client.query("UPDATE orders SET manual_coupon_code=$2 WHERE id=$1",[orderId,requested]);
+    }
+    await client.query("COMMIT");
+    res.json({quote});
+  } catch(err) {
+    if(client) await client.query("ROLLBACK").catch(()=>{});
+    next(err);
+  } finally { if(client) client.release(); }
+});
+
 // POST /api/payment/create-order
 // Body: { orderId }
 router.post("/create-order", requireCustomer, async (req, res) => {
@@ -88,7 +121,7 @@ router.post("/create-order", requireCustomer, async (req, res) => {
       });
     }
 
-    const amount = Number(order.amount);
+    const amount = lockedPaise(order);
 
     /*
      * Momently stores the amount in whole INR.
@@ -105,6 +138,13 @@ router.post("/create-order", requireCustomer, async (req, res) => {
       });
     }
 
+    const quote = await quoteOrder(client, order);
+    const expected = req.body.expectedPaise ?? Number(order.amount) * 100;
+    if (expected !== quote.payable) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({error:"Your total changed. Review the updated amount and press Pay again."});
+    }
+
     /*
      * IMPORTANT:
      * If a Razorpay order already exists, reuse it.
@@ -117,7 +157,7 @@ router.post("/create-order", requireCustomer, async (req, res) => {
       return res.json(
         publicPayment(order, {
           id: order.razorpay_order_id,
-          amount: amount * 100,
+          amount: quote.payable,
           currency: PAYMENT_CURRENCY,
         })
       );
@@ -128,7 +168,7 @@ router.post("/create-order", requireCustomer, async (req, res) => {
      * A concurrent request must wait until this transaction finishes.
      */
     const rpOrder = await razorpay.createOrder({
-      amountInPaise: amount * 100,
+      amountInPaise: quote.payable,
       currency: PAYMENT_CURRENCY,
       receipt: order.id,
     });
@@ -139,7 +179,7 @@ router.post("/create-order", requireCustomer, async (req, res) => {
     if (
       !rpOrder ||
       !isNonEmptyString(rpOrder.id, 128) ||
-      Number(rpOrder.amount) !== amount * 100 ||
+      Number(rpOrder.amount) !== quote.payable ||
       rpOrder.currency !== PAYMENT_CURRENCY
     ) {
       throw new Error(
@@ -149,7 +189,7 @@ router.post("/create-order", requireCustomer, async (req, res) => {
 
     const updateResult = await client.query(
       `UPDATE orders
-       SET razorpay_order_id = $1,
+       SET razorpay_order_id = $1, locked_amount_paise = $4,
            updated_at = CURRENT_TIMESTAMP
        WHERE id = $2
          AND user_id = $3
@@ -159,9 +199,14 @@ router.post("/create-order", requireCustomer, async (req, res) => {
         rpOrder.id,
         order.id,
         req.user.id,
+        quote.payable,
       ]
     );
 
+    if (quote.campaignId) {
+      await client.query("INSERT INTO coupon_redemptions(order_id,coupon_id,code,original_paise,payable_paise) VALUES($1,$2,$3,$4,$5)",
+        [order.id,quote.campaignId,quote.code,quote.original,quote.payable]);
+    }
     if (updateResult.rowCount !== 1) {
       throw new Error(
         "Unable to link Razorpay order to Momently order."
@@ -290,7 +335,7 @@ router.post("/verify", requireCustomer, async (req, res) => {
       });
     }
 
-    const amount = Number(order.amount);
+    const amount = lockedPaise(order);
 
     if (
       !Number.isSafeInteger(amount) ||
@@ -358,7 +403,7 @@ router.post("/verify", requireCustomer, async (req, res) => {
     if (
       !rpOrder ||
       rpOrder.id !== order.razorpay_order_id ||
-      Number(rpOrder.amount) !== amount * 100 ||
+      Number(rpOrder.amount) !== amount ||
       rpOrder.currency !== PAYMENT_CURRENCY
     ) {
       return res.status(400).json({
@@ -372,7 +417,7 @@ router.post("/verify", requireCustomer, async (req, res) => {
       rpPayment.id !== razorpayPaymentId.trim() ||
       rpPayment.order_id !==
         order.razorpay_order_id ||
-      Number(rpPayment.amount) !== amount * 100 ||
+      Number(rpPayment.amount) !== amount ||
       rpPayment.currency !== PAYMENT_CURRENCY ||
       rpPayment.status !== "captured"
     ) {
@@ -580,11 +625,10 @@ router.post("/webhook", async (req, res) => {
             });
           }
 
-          const storedAmount =
-            Number(order.amount);
+          const storedAmount = lockedPaise(order);
 
           const expectedAmount =
-            storedAmount * 100;
+            storedAmount;
 
           /*
            * Validate the Momently amount before touching payment state.

@@ -23,6 +23,7 @@ function toPublicTemplate(row) {
     mood: row.mood,
     accent: row.accent,
     price: row.price,
+    offerPercent: Number(row.offer_percent || 0),
     previewSeed: row.preview_seed,
 
     shortDescription:
@@ -142,7 +143,10 @@ router.get("/", async (_req, res) => {
         "shortDescription",
         description,
         is_enabled,
-        created_at
+        created_at, (SELECT max(c.percent) FROM coupon_templates ct JOIN coupon_campaigns c ON c.id=ct.coupon_id
+          WHERE ct.template_id=templates.id AND c.auto_apply AND NOT c.archived AND NOT c.paused
+          AND c.starts_at<=statement_timestamp() AND c.ends_at>statement_timestamp()
+          AND templates.price::bigint*(100-c.percent)>=100) AS offer_percent
       FROM templates
       WHERE is_enabled = 1
       ORDER BY created_at DESC

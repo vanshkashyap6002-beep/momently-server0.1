@@ -304,7 +304,7 @@ router.get(
         memorySlug: row.memory_slug,
         memoryUrl: row.memory_url || null,
 
-        amount: row.amount,
+        amount: row.locked_amount_paise == null ? row.amount : Number(row.locked_amount_paise) / 100,
         status: row.status,
         paymentStatus: row.payment_status,
 
@@ -448,7 +448,7 @@ router.get(
         memorySlug: row.memory_slug,
         memoryUrl: row.memory_url || null,
 
-        amount: row.amount,
+        amount: row.locked_amount_paise == null ? row.amount : Number(row.locked_amount_paise) / 100,
         status: row.status,
         paymentStatus: row.payment_status,
 
