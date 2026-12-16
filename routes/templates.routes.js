@@ -7,6 +7,7 @@ const {
 } = require("../middleware/adminAuth");
 
 const router = express.Router();
+const { publisher } = require("../lib/triggerDeployment");
 
 // --------------------------------------------------
 // Helpers
@@ -154,6 +155,7 @@ router.get("/", async (_req, res) => {
     );
 
     return res.json({
+      enabledCount: result.rows.length,
       templates:
         result.rows.map(toPublicTemplate),
     });
@@ -175,6 +177,14 @@ router.get("/", async (_req, res) => {
 // IMPORTANT:
 // These must stay BEFORE /:slug
 // --------------------------------------------------
+
+router.get("/admin/deployment", requireAdmin, (_req, res) => {
+  res.set("Cache-Control", "no-store").json(publisher.status());
+});
+
+router.post("/admin/deployment", requireAdmin, (_req, res) => {
+  res.json(publisher.enqueue());
+});
 
 // Get all templates for admin
 router.get(
@@ -207,6 +217,7 @@ router.get(
       );
 
       return res.json({
+        deployment: publisher.status(),
         templates:
           result.rows.map(
             toPublicTemplate
@@ -237,10 +248,10 @@ router.post(
 
       const templateId = randomUUID();
 
-      if (!values.slug) {
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(values.slug) || values.slug === "admin" || values.slug.length > 120) {
         return res.status(400).json({
           error:
-            "Template slug is required.",
+            "Use lowercase letters, numbers and single hyphens for the template URL (up to 120 characters).",
         });
       }
 
@@ -265,7 +276,7 @@ router.post(
         });
       }
 
-      if (!Number.isFinite(values.price)) {
+      if (!Number.isFinite(values.price) || values.price < 0) {
         return res.status(400).json({
           error:
             "Template price must be a valid number.",
@@ -362,6 +373,7 @@ router.post(
       );
 
       return res.status(201).json({
+        deployment: publisher.enqueue(),
         template:
           toPublicTemplate(
             result.rows[0]
@@ -460,6 +472,7 @@ router.put(
         }
 
         return res.json({
+          deployment: publisher.enqueue(),
           template:
             toPublicTemplate(
               result.rows[0]
@@ -474,10 +487,10 @@ router.put(
       const values =
         getTemplateValues(req.body);
 
-      if (!values.slug) {
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(values.slug) || values.slug === "admin" || values.slug.length > 120) {
         return res.status(400).json({
           error:
-            "Template slug is required.",
+            "Use lowercase letters, numbers and single hyphens for the template URL (up to 120 characters).",
         });
       }
 
@@ -502,7 +515,7 @@ router.put(
         });
       }
 
-      if (!Number.isFinite(values.price)) {
+      if (!Number.isFinite(values.price) || values.price < 0) {
         return res.status(400).json({
           error:
             "Template price must be a valid number.",
@@ -592,6 +605,7 @@ router.put(
       }
 
       return res.json({
+        deployment: publisher.enqueue(),
         template:
           toPublicTemplate(
             result.rows[0]
@@ -673,6 +687,7 @@ router.delete(
       }
 
       return res.json({
+        deployment: publisher.enqueue(),
         template:
           toPublicTemplate(
             result.rows[0]
