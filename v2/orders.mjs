@@ -1,0 +1,102 @@
+import {requireThat as check} from './accounts.mjs'
+import {createHash,createHmac,timingSafeEqual} from 'node:crypto'
+
+// One private localhost checkout. Supabase enforces a single live order per draft.
+export function lockerTrial(binding,hosted,real,start=Date.now()){
+  if(!binding)return ()=>false
+  check(!hosted&&real&&/^[a-f0-9]{64}$/.test(binding),'Private checkout requires local live mode.')
+  return (owner,draft,now=Date.now())=>Boolean(owner&&draft&&now<start+3600000&&
+    createHash('sha256').update(owner+':'+draft).digest('hex')===binding)
+}
+
+export function verifyReceipt(order,receipt,secret){
+  const {razorpay_payment_id:pid,razorpay_signature:sig}=receipt
+  check(receipt.razorpay_order_id===order.gateway&&/^pay_[a-zA-Z0-9]+$/.test(pid)&&
+    typeof sig==='string'&&/^[a-f0-9]{64}$/.test(sig),'Payment unverified.',403)
+  const digest=createHmac('sha256',secret).update(order.gateway+'|'+pid).digest()
+  check(timingSafeEqual(digest,Buffer.from(sig,'hex')),'Invalid signature.',403)
+  return pid
+}
+export function captured(order,p){
+  return /^pay_[a-zA-Z0-9]+$/.test(p.id)&&p.order_id===order.gateway&&p.amount===order.amount&&
+    p.currency==='INR'&&p.status==='captured'&&p.captured===true
+}
+
+export function gatewayConfig(env){
+  const real=env.CHERMO_V2_LIVE==='enabled'
+  const id=real?env.V2_RAZORPAY_LIVE_ID:env.RAZORPAY_TEST_ID
+  const secret=real?env.V2_RAZORPAY_LIVE_SECRET:env.RAZORPAY_TEST_SECRET
+  if(real){
+    check(env.CHERMO_V2_MODE==='supabase'&&/^rzp_live_[A-Za-z0-9]+$/.test(id)&&secret,'Live mode requires Supabase and matching V2 live credentials.')
+  }else check(!!id===!!secret&&(!id||/^rzp_test_[A-Za-z0-9]+$/.test(id))&&
+    (env.V2_REQUIRE_RAZORPAY!=='1'||id),'Use the matching V2 test credentials.')
+  return {real,id,secret}
+}
+
+export function cloudOrders(client,bucket,test,real=false){
+  const mode=real?'razorpay_live':test?'razorpay_test':'simulation'
+  const table=()=>client.from('chermo_v2_orders')
+  const payments=()=>client.from('chermo_v2_payments')
+  function read({data,error}){
+    check(error?.code!=='23505','Checkout already reserved. Open My Gifts to resume.',409)
+    check(!error,'Order storage unavailable. Check payment status before retrying.',503)
+    return data
+  }
+  async function find(column,value){
+    const row=read(await table().select('*,chermo_v2_payments(token)').eq('mode',mode).eq(column,value).maybeSingle())
+    if(!row)return null
+    const {chermo_v2_payments:payment,...order}=row
+    return {...order,paid:Array.isArray(payment)?payment.length>0:!!payment}
+  }
+  async function snapshot(token,rev,body){
+    const object='published/'+token+'-'+rev+'.json'
+    const {error}=await bucket.upload(object,Buffer.from(body),{contentType:'application/json',upsert:false})
+    if(error){
+      // An interrupted publish may already have uploaded this exact revision.
+      const prior=await bucket.download(object)
+      check(!prior.error&&await prior.data.text()===body,'Gift snapshot unavailable. Retry from My Gifts.',503)
+    }
+    return object
+  }
+  async function reserve({draft,token,slug,snapshot:body,rev,amount,coupon}){
+    const object=await snapshot(token,rev,body)
+    const {error}=await table().insert({draft,token,slug,rev,amount,coupon,mode,object,gateway:test?null:'sim_'+token})
+    if(error?.code==='23505')await bucket.remove([object])
+    read({error})
+    return find('draft',draft)
+  }
+  async function attach(order,gateway){
+    read(await table().update({gateway}).eq('mode',mode).eq('token',order.token).is('gateway',null))
+    const current=await find('draft',order.draft)
+    check(current?.gateway,'Order setup pending. Retry from My Gifts.',503)
+    return current
+  }
+  async function record(order,paymentId){
+    const payment_id=mode==='simulation'?'sim_'+order.token:paymentId
+    const {token,gateway,amount}=order
+    const {error}=await payments().insert({token,gateway,amount,mode,payment_id})
+    if(error?.code==='23505'){
+      const prior=read(await payments().select('payment_id').eq('token',token).maybeSingle())
+      check(prior?.payment_id===payment_id,'Payment needs review. Do not pay again.',409)
+    }else read({error})
+  }
+  async function publish(order){
+    check(order.paid,'Payment pending.',409)
+    const object=order.snapshot?await snapshot(order.token,order.rev,order.snapshot):order.object
+    const saved=read(await table().update({object,live:true,rev:order.rev}).eq('mode',mode)
+      .eq('token',order.token).lte('rev',order.rev).select('slug').maybeSingle())
+    check(saved,'A newer version is already live.',409)
+    return {link:'/m/'+saved.slug}
+  }
+  async function recent(){
+    const rows=read(await table().select('created_at,gateway,amount,coupon,live,chermo_v2_payments(verified_at)')
+      .eq('mode',mode).order('created_at',{ascending:false}).limit(50))
+    return rows.map(({chermo_v2_payments:payment,...order})=>({
+      ...order,paid:Array.isArray(payment)?payment.length>0:!!payment
+    }))
+  }
+  return {recent,purchase:draft=>find('draft',draft),forGateway:id=>find('gateway',id),async recipient(slug){
+    const row=await find('slug',slug)
+    return row?.live&&row.paid?row:null
+  },reserve,attach,record,publish}
+}

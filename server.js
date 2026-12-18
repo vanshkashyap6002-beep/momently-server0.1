@@ -1,5 +1,5 @@
 require("./lib/env");
-require("./scripts/seed-templates");
+// Run npm run seed explicitly to preserve the admin catalogue.
 
 const express = require("express");
 const cookieParser = require("cookie-parser");
@@ -78,6 +78,7 @@ app.use(
   express.raw({ type: "application/json" })
 );
 
+require("./v2/mount")(app);
 app.use(express.json({ limit: "2mb" }));
 
 // ---------------------------------------------------------------------------
@@ -125,7 +126,8 @@ app.use((_req, res) => {
 // Start server
 // ---------------------------------------------------------------------------
 
-app.listen(PORT, () => {
+module.exports = app;
+if (require.main === module) app.listen(PORT, () => {
   console.log(
     `Momently Stage 1 running on port ${PORT}`
   );

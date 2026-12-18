@@ -315,10 +315,9 @@ router.get("/google/callback", async (req, res) => {
     }
 
     const nextPath = saved.nextUrl || "/templates.html";
-
-    return res.redirect(
-      `${frontendBaseUrl}${nextPath.startsWith("/") ? nextPath : `/${nextPath}`}`
-    );
+    const base = new URL(frontendBaseUrl);
+    const target = new URL(nextPath.startsWith("/") ? nextPath : "/" + nextPath, base);
+    return res.redirect(target.origin === base.origin ? target.href : new URL("/templates", base).href);
   } catch (err) {
     console.error(
       "Google OAuth callback error:",

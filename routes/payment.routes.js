@@ -612,14 +612,10 @@ router.post("/webhook", async (req, res) => {
           const order =
             result.rows[0];
 
-          /*
-           * Unknown Razorpay order:
-           * acknowledge the webhook so Razorpay does not repeatedly retry an
-           * event that Momently cannot map.
-           */
+          // Only hand off verified captures that do not belong to Neon.
           if (!order) {
             await client.query("COMMIT");
-
+            await req.app.locals.lockerCaptured?.(payment);
             return res.json({
               received: true,
             });
