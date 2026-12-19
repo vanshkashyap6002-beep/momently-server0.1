@@ -1,6 +1,6 @@
 import {randomBytes,randomUUID,scrypt,timingSafeEqual} from 'node:crypto'
 import {promisify} from 'node:util'
-import {validGift,slugPattern} from './gift.mjs'
+import {validGift,slugPattern,templates} from './gift.mjs'
 const derive=promisify(scrypt)
 export function requireThat(ok,message,status=400){
   if(!ok)throw Object.assign(Error(message),{status})
@@ -53,7 +53,10 @@ export function accounts(db,port,media,cloud){
     if(existing)requireThat(rev===existing.rev,'This draft changed in another tab. Reload before editing.',409)
     const previous=existing?JSON.parse(existing.body):null
     let gift={...previous,...patch}
-    const keys=['name','date','cake','message','closing','photos','captions','music','musicName','slug','samples']
+    const template=gift.template??'the-locker'
+    requireThat(typeof template==='string'&&Object.hasOwn(templates,template),'Unknown template.')
+    requireThat(!existing||template===(previous.template??'the-locker'),'Start a new draft to switch templates.',409)
+    const keys=['template','name','date','cake','message','closing','photos','captions','music','musicName','slug','samples']
     requireThat(Object.keys(gift).every(k=>keys.includes(k))&&typeof gift.samples==='boolean'
       &&typeof gift.musicName==='string'&&gift.musicName.length<=255&&typeof gift.slug==='string'&&gift.slug.length<=52,'Invalid fields.')
     const changedMedia=!existing||'photos' in patch||'music' in patch
@@ -86,7 +89,7 @@ export function accounts(db,port,media,cloud){
   }
   function list(email){
     if(cloud)return cloud.list(email)
-    return db.prepare("SELECT d.id,d.rev,json_extract(d.body,'$.name') AS name,d.changed,p.slug,p.live,p.paid,p.rev AS approved FROM drafts d LEFT JOIN purchases p ON d.id=p.draft WHERE owner=? ORDER BY changed DESC").all(email)
+    return db.prepare("SELECT d.id,d.rev,json_extract(d.body,'$.name') AS name,json_extract(d.body,'$.template') AS template,d.changed,p.slug,p.live,p.paid,p.rev AS approved FROM drafts d LEFT JOIN purchases p ON d.id=p.draft WHERE owner=? ORDER BY changed DESC").all(email)
   }
   async function open(owner,id){
     const row=await mine(owner,id)

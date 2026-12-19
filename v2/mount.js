@@ -17,6 +17,8 @@ async function initialize() {
   };
   const gateway = gatewayConfig(env);
   const cloud = await connect(config(env));
+  const {ownerNotification} = await import('./owner-email.mjs');
+  cloud.notifyPublished = ownerNotification(cloud.client, require('../lib/mailer').sendMemoryPublishedEmail);
   return createLocker({
     env, gateway, cloud, neon: require('../lib/db'),
     location: {hosted:true, origin:site, port:443}

@@ -1,6 +1,7 @@
 import {createClient} from '@supabase/supabase-js'
 import {randomBytes,createHash} from 'node:crypto'
 import {requireThat as check} from './accounts.mjs'
+import {templates} from './gift.mjs'
 
 const options={auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false}}
 export const bucketName='chermo-v2'
@@ -73,7 +74,9 @@ export function cloudSessions(authClient,port,hosted=false){
     }})
     check(!error&&data?.url,'Google sign-in unavailable.',503)
     const key=randomBytes(32).toString('hex')
-    const target=typeof next==='string'&&/^\/edit(?:\?id=[a-f0-9-]{36})?$/.test(next)?next:'/my-gifts'
+    const edition=typeof next==='string'&&next.match(/^\/edit\?template=([a-z0-9-]+)$/)?.[1]
+    const target=typeof next==='string'&&(/^\/edit(?:\?id=[a-f0-9-]{36})?$/.test(next)||
+      (edition&&Object.hasOwn(templates,edition)))?next:'/my-gifts'
     pending.set(key,{client,target,until:Date.now()+300000})
     res.setHeader('Set-Cookie',flowCookie+'='+key+'; HttpOnly; SameSite=Lax; Path=/; Max-Age=300'+secure)
     return {url:data.url}
@@ -117,7 +120,37 @@ export function cloudSessions(authClient,port,hosted=false){
     res.setHeader('Set-Cookie',cookie+'='+key+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800'+secure)
     return {email:data.user.email}
   }
-  return {identity,auth,beginGoogle,finishGoogle}
+  const resets=new Map(),resetCookie='chermoReset'+port
+  async function requestReset(res,origin,value){
+    const email=String(value||'').trim().toLowerCase()
+    check(email.length<=254&&/^[^\s@]+@[^\s@]+$/.test(email),'Enter a valid email.')
+    for(const [key,r] of resets)if(r.until<Date.now())resets.delete(key)
+    check(resets.size<200,'Please try again later.',429)
+    const client=authClient(true)
+    const {error}=await client.resetPasswordForEmail(email,{redirectTo:origin+'/my-gifts?recover=1'})
+    check(!error||error.status<500,'Email delivery is temporarily unavailable.',503)
+    check(error?.status!==429,'Wait a few minutes before requesting another email.',429)
+    const key=randomBytes(32).toString('hex')
+    resets.set(key,{client,email,until:Date.now()+900000})
+    res.setHeader('Set-Cookie',resetCookie+'='+key+'; HttpOnly; SameSite=Lax; Path=/; Max-Age=900'+secure)
+    return {sent:true}
+  }
+  async function reset(req,{code,password}){
+    const key=(req.headers.cookie||'').split('; ').find(c=>c.startsWith(resetCookie+'='))?.split('=')[1]
+    const flow=resets.get(key)
+    check(flow&&flow.until>Date.now()&&typeof code==='string'&&code.length>0,'Request a fresh reset email in this browser.',401)
+    check(typeof password==='string'&&password.length>=8&&password.length<=128,'Use 8 to 128 characters.')
+    resets.delete(key)
+    const {data,error}=await flow.client.exchangeCodeForSession(code)
+    check(!error&&data?.session&&data.user?.email?.toLowerCase()===flow.email,'Request a fresh reset email.',401)
+    try{
+      const result=await flow.client.updateUser({password})
+      check(!result.error,'Password update failed. Request another email and choose a different password.',400)
+      for(const [id,s] of sessions)if(s.uid===data.user.id)sessions.delete(id)
+      return {updated:true}
+    }finally{await flow.client.signOut({scope:'local'}).catch(()=>{})}
+  }
+  return {identity,auth,beginGoogle,finishGoogle,requestReset,reset}
 }
 
 export function mediaStore(bucket,samples=new Map()){

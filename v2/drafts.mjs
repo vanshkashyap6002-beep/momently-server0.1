@@ -44,7 +44,7 @@ export function draftStore(client,bucket,purchase,samples){
   async function list(owner){
     return Promise.all((await rows(owner)).map(async({id,rev,changed,body})=>{
       const p=await purchase(id)
-      return {id,rev,changed,name:body.name,slug:p?.slug??null,sharePath:p?.sharePath,live:p?Number(p.live):null,paid:p?Number(p.paid):null,approved:p?.rev??null}
+      return {id,rev,changed,template:body.template,name:body.name,slug:p?.slug??null,sharePath:p?.sharePath,live:p?Number(p.live):null,paid:p?Number(p.paid):null,approved:p?.rev??null}
     }))
   }
   // Single V2 server. Purchases contain self-contained snapshots, never draft paths.

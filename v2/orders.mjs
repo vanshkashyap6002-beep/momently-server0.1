@@ -1,4 +1,6 @@
 import {requireThat as check} from './accounts.mjs'
+import {giftPath} from './hosting.mjs'
+import {slugPattern} from './gift.mjs'
 import {createHash,createHmac,timingSafeEqual} from 'node:crypto'
 
 // One private localhost checkout. Supabase enforces a single live order per draft.
@@ -33,7 +35,7 @@ export function gatewayConfig(env){
   return {real,id,secret}
 }
 
-export function cloudOrders(client,bucket,test,real=false){
+export function cloudOrders(client,bucket,test,real=false,notifyPublished){
   const mode=real?'razorpay_live':test?'razorpay_test':'simulation'
   const table=()=>client.from('chermo_v2_orders')
   const payments=()=>client.from('chermo_v2_payments')
@@ -83,9 +85,20 @@ export function cloudOrders(client,bucket,test,real=false){
   async function publish(order){
     check(order.paid,'Payment pending.',409)
     const object=order.snapshot?await snapshot(order.token,order.rev,order.snapshot):order.object
-    const saved=read(await table().update({object,live:true,rev:order.rev}).eq('mode',mode)
-      .eq('token',order.token).lte('rev',order.rev).select('slug').maybeSingle())
+    // Only one of the webhook and browser can change live from false to true.
+    const first=real&&notifyPublished&&!order.live
+    const update=table().update({object,live:true,rev:order.rev}).eq('mode',mode)
+      .eq('token',order.token).lte('rev',order.rev)
+    if(first)update.eq('live',false)
+    const saved=read(await update.select('slug').maybeSingle())
+    if(first&&!saved){
+      const current=await find('token',order.token)
+      check(current?.live&&current.paid,'Publication pending. Refresh My Gifts.',409)
+      return {link:'/m/'+current.slug}
+    }
     check(saved,'A newer version is already live.',409)
+    if(first)Promise.resolve().then(()=>notifyPublished(order))
+      .catch(()=>console.warn('Gift published. Owner email delivery could not be confirmed.'))
     return {link:'/m/'+saved.slug}
   }
   async function recent(){
@@ -95,8 +108,30 @@ export function cloudOrders(client,bucket,test,real=false){
       ...order,paid:Array.isArray(payment)?payment.length>0:!!payment
     }))
   }
-  return {recent,purchase:draft=>find('draft',draft),forGateway:id=>find('gateway',id),async recipient(slug){
-    const row=await find('slug',slug)
+  async function customLink(draft,{alias,checkOnly=false},hosted){
+    check(hosted,'Custom links are available on the published site.',409)
+    check(typeof alias==='string'&&alias.length<=52&&slugPattern.test(alias)&&typeof checkOnly==='boolean',
+      'Use lowercase letters, numbers and single hyphens.')
+    const order=await find('draft',draft)
+    if(!checkOnly)check(order?.live&&order.paid,'Publish your gift first.',409)
+    if(order)check('share_alias' in order,'Custom links are temporarily unavailable.',503)
+    const used=await find('share_alias',alias)
+    const original=await find('slug',alias)
+    const available=[used,original].every(row=>!row||row.token===order?.token)
+    if(checkOnly)return {available}
+    check(available,'That name is taken. Try another.',409)
+    const {error,data}=await table().update({share_alias:alias===order.slug?null:alias})
+      .eq('mode',mode).eq('token',order.token).eq('live',true)
+      .select('slug,share_alias,token').maybeSingle()
+    check(error?.code!=='23505','That name is taken. Try another.',409)
+    check(!error&&data,'Could not update your link. Please retry.',503)
+    return {link:giftPath(data,true)}
+  }
+  async function published(column,name){
+    const row=await find(column,name)
     return row?.live&&row.paid?row:null
-  },reserve,attach,record,publish}
+  }
+  return {recent,customLink,purchase:draft=>find('draft',draft),forGateway:id=>find('gateway',id),
+    recipient:slug=>published('slug',slug),recipientAlias:alias=>published('share_alias',alias),
+    reserve,attach,record,publish}
 }

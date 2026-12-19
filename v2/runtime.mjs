@@ -9,7 +9,7 @@ import {cloudSessions,mediaStore} from './supabase.mjs'
 import pricing from '../lib/couponPricing.js'
 import {shell} from './shell.mjs'
 import {fileURLToPath} from 'node:url'
-import {validGift,renderGift,slugPattern} from './gift.mjs'
+import {validGift,renderGift,slugPattern,templates} from './gift.mjs'
 
 export async function createLocker({cloud,db,env,location,gateway,catalogue=[],neon}){
 const {real,id,secret}=gateway
@@ -18,8 +18,8 @@ const trial=lockerTrial(env.V2_LOCKER_TRIAL,hosted,real)
 const bucket=cloud?.bucket
 const sessions=cloud?cloudSessions(cloud.authClient,port,hosted):null
 const root=hosted?fileURLToPath(new URL('./public',import.meta.url)):resolve('dist')
-const locker=catalogue.find(t=>t.slug==='the-locker')
-const orders=cloud?cloudOrders(cloud.client,bucket,!!id,real):null
+
+const orders=cloud?cloudOrders(cloud.client,bucket,!!id,real,cloud.notifyPublished):null
 const purchase=orders?async draft=>{
   const order=await orders.purchase(draft)
   if(order?.live&&order.paid)order.sharePath=giftPath(order,hosted)
@@ -38,7 +38,10 @@ if(drafts&&db){
 }
 
 async function quote(code,buyer,draft){
-  if(neon)return catalogueQuote(neon,code)
+  const slug=draft?JSON.parse((await account.mine(buyer,draft)).body).template??'the-locker':'the-locker'
+  if(neon)return catalogueQuote(neon,code,slug)
+  const locker=catalogue.find(t=>t.slug===slug)
+  check(locker,'Template unavailable.',409)
   if(real){
     if(trial(buyer,draft)){
       check(!code,'Coupons cannot be combined with a private test.')
@@ -196,7 +199,7 @@ async function handle(req,res){
       return res.end()
     }
     if(hosted)check(p.startsWith('/api/')||p.startsWith('/m/'),'Unknown Locker route.',404)
-    const protectedRoute=['/api/auth/me','/api/save','/api/draft','/api/drafts','/api/finish','/api/status','/api/order','/api/quote'].includes(p)
+    const protectedRoute=['/api/link','/api/auth/me','/api/save','/api/draft','/api/drafts','/api/finish','/api/status','/api/order','/api/quote'].includes(p)
     const identity=sessions&&protectedRoute?await sessions.identity(req):null
     const buyer=sessions?identity?.owner:account.user(req)
     if(req.method==='POST'){
@@ -208,9 +211,20 @@ async function handle(req,res){
       const input=await read(req)
       check(input&&typeof input==='object'&&!Array.isArray(input),'Invalid request.')
       if(cloud?.google&&p==='/api/google')return json(await sessions.beginGoogle(res,origin,input.next))
+      if(cloud&&p==='/api/recovery'){
+        limit('recover:'+String(input.email||'').trim().toLowerCase().slice(0,254),3)
+        return json(await sessions.requestReset(res,origin,input.email))
+      }
+      if(cloud&&p==='/api/reset')return json(await sessions.reset(req,input))
       if(login)limit('email:'+String(input?.email||'').trim().toLowerCase().slice(0,254),10)
       if(['/api/login','/api/signup','/api/auth/logout'].includes(p))return json(await (sessions||account).auth(req,res,p.split('/').pop(),input))
       check(buyer,'Sign in again to continue.',401)
+      if(p==='/api/link'){
+        check(orders,'Use cloud storage to customize a link.',409)
+        limit('link:'+buyer,20)
+        const draft=(await account.mine(buyer,input.id)).id
+        return json(await orders.customLink(draft,input,hosted))
+      }
       if(p==='/api/save')return json(await account.save(buyer,input))
       if(p==='/api/order')return json(await checkout(buyer,input))
       if(p==='/api/finish'||p==='/api/status'){
@@ -268,9 +282,10 @@ async function handle(req,res){
 return {handle,onCaptured:payment=>completePayment(orders,payment),recentOrders:()=>orders.recent()}
 }
 
-export async function catalogueQuote(neon,code){
-  const {rows:[template]}=await neon.query("SELECT id,price FROM templates WHERE slug='the-locker' AND is_enabled=1")
-  check(template&&Number.isSafeInteger(Number(template.price))&&Number(template.price)>=1,'The Locker is currently unavailable.',409)
+export async function catalogueQuote(neon,code,slug='the-locker'){
+  check(Object.hasOwn(templates,slug),'Unknown template.',409)
+  const {rows:[template]}=await neon.query("SELECT id,price FROM templates WHERE slug=$1 AND is_enabled=1",[slug])
+  check(template&&Number.isSafeInteger(Number(template.price))&&Number(template.price)>=1,'This template is currently unavailable.',409)
   const coupon=String(code||'').trim().toUpperCase()
   check(coupon.length<=64,'Invalid coupon.')
   const q=await pricing.quoteOrder(neon,{amount:template.price,template_id:template.id},coupon||null)
