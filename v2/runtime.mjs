@@ -1,3 +1,6 @@
+import {imported,design,validate,recipient} from './studio/index.mjs'
+import {resolveListing} from './studio/management.mjs'
+import {storage} from './studio/index.mjs'
 import {giftPath,recipientFor} from './hosting.mjs'
 import {accounts,requireThat as check} from './accounts.mjs'
 import {draftStore,sampleFiles} from './drafts.mjs'
@@ -11,7 +14,7 @@ import {shell} from './shell.mjs'
 import {fileURLToPath} from 'node:url'
 import {validGift,renderGift,slugPattern,templates} from './gift.mjs'
 
-export async function createLocker({cloud,db,env,location,gateway,catalogue=[],neon}){
+export async function createLocker({cloud,db,env,location,gateway,catalogue=[],neon,studio=false,studioStorage}){
 const {real,id,secret}=gateway
 const {hosted,host,port,origin}=location
 const trial=lockerTrial(env.V2_LOCKER_TRIAL,hosted,real)
@@ -27,7 +30,18 @@ const purchase=orders?async draft=>{
 }:(draft=>db.prepare('SELECT * FROM purchases WHERE draft=?').get(draft))
 const samples=bucket?sampleFiles(root):null
 const drafts=cloud?draftStore(cloud.client,bucket,purchase,samples):null
-const account=accounts(db,port,bucket?mediaStore(bucket,samples):null,drafts)
+async function custom(slug,active){
+  if(!studio||!imported(slug))return null
+  if(active){
+    const enabled=neon?(await neon.query('SELECT id FROM templates WHERE slug=$1 AND is_enabled=1',[slug])).rows.length:
+      catalogue.some(t=>t.slug===slug&&t.isEnabled)
+    check(enabled,'This design is unavailable.',404)
+  }
+  const t=await design(slug,studioStorage)
+  return {t,validate:g=>validate(g,t)}
+}
+const resolver=studio&&neon?slug=>resolveListing(neon,slug):null
+const account=accounts(db,port,bucket?mediaStore(bucket,samples):null,drafts,custom,resolver)
 if(drafts&&db){
   await drafts.importLegacy(db.prepare('SELECT * FROM drafts').all())
   await purchase('00000000-0000-0000-0000-000000000000')
@@ -38,8 +52,10 @@ if(drafts&&db){
 }
 
 async function quote(code,buyer,draft){
-  const slug=draft?JSON.parse((await account.mine(buyer,draft)).body).template??'the-locker':'the-locker'
-  if(neon)return catalogueQuote(neon,code,slug)
+  const saved=draft?JSON.parse((await account.mine(buyer,draft)).body):{}
+  const slug=saved.listing??saved.template??'the-locker'
+  if(!resolver&&imported(slug))check(await custom(slug,true),'Design unavailable.',409)
+  if(neon)return catalogueQuote(neon,code,slug,studio)
   const locker=catalogue.find(t=>t.slug===slug)
   check(locker,'Template unavailable.',409)
   if(real){
@@ -95,7 +111,9 @@ async function checkout(buyer,input){
     check(!creating.has(row.id),'Publishing in progress.',409)
   }
   const gift=JSON.parse(row.body)
-  check(input.rev===row.rev&&validGift(gift),'Preview your latest saved changes first.',409)
+  const bundle=await custom(gift.template,!order&&!resolver)
+  if(bundle)row.body=JSON.stringify({...gift,design:bundle.t})
+  check(input.rev===row.rev&&(bundle?validate(gift,bundle.t,true):validGift(gift)),'Preview your latest saved changes first.',409)
   check(slugPattern.test(gift.slug),'Choose a valid link.')
   if(order){
     check(order.slug===gift.slug,'Your published link stays the same.')
@@ -199,6 +217,23 @@ async function handle(req,res){
       return res.end()
     }
     if(hosted)check(p.startsWith('/api/')||p.startsWith('/m/'),'Unknown Locker route.',404)
+    if(studio&&req.method==='GET'&&/^\/api\/studio-cover\/[a-f0-9-]{36}\.jpg$/.test(p)){
+      const store=await (studioStorage||storage)()
+      const image=await store.get('covers/'+p.split('/').pop()).catch(()=>null)
+      check(image,'Cover not found.',404)
+      res.setHeader('Content-Type','image/jpeg')
+      return res.end(image)
+    }
+    if(resolver&&p==='/api/edition'&&req.method==='GET'){
+      return json({key:await resolver(u.searchParams.get('slug'))})
+    }
+    if(studio&&p==='/api/design'&&req.method==='GET'){
+      const listing=u.searchParams.get('slug')
+      const key=resolver?await resolver(listing):listing
+      const item=await custom(key,!resolver)
+      check(item,'Unknown design.',404)
+      return json({...item.t,designKey:key})
+    }
     const protectedRoute=['/api/link','/api/auth/me','/api/save','/api/draft','/api/drafts','/api/finish','/api/status','/api/order','/api/quote'].includes(p)
     const identity=sessions&&protectedRoute?await sessions.identity(req):null
     const buyer=sessions?identity?.owner:account.user(req)
@@ -240,7 +275,9 @@ async function handle(req,res){
       check(buyer,'Please sign in.',401)
       if(p==='/api/drafts')return json(await account.list(buyer))
       const row=await account.open(buyer,u.searchParams.get('id')),o=await purchase(row.id)
-      return json({id:row.id,rev:row.rev,gift:JSON.parse(row.body),owner:buyer,
+      const gift=JSON.parse(row.body)
+      return json({id:row.id,rev:row.rev,gift,owner:buyer,
+        ...(studio&&imported(gift.template)?{design:(await custom(gift.template,false)).t}:{}),
         order:o?{live:o.live,paid:o.paid,slug:o.slug,sharePath:o.sharePath,rev:o.rev,amount:o.amount,razor:!!id,real}:null})
     }
     if(p==='/api/quote'&&neon){check(buyer,'Please sign in.',401);limit('quote:'+buyer,30)}
@@ -257,7 +294,9 @@ async function handle(req,res){
         body=await data.text()
       }
       res.setHeader('Content-Type',types['.html'])
-      return res.end(renderGift(shell,JSON.parse(body)))
+      const gift=JSON.parse(body)
+      if(imported(gift.template)&&gift.design)return recipient(res,gift)
+      return res.end(renderGift(shell,gift))
     }
     check(!hosted,'Unknown Locker route.',404)
     if(p==='/templates/the-locker'||p==='/create-memory'&&u.searchParams.get('template')==='the-locker'){
@@ -279,11 +318,26 @@ async function handle(req,res){
     json({error:e.status?e.message:'Unable to complete that request. Please retry.'})
   }
 }
-return {handle,onCaptured:payment=>completePayment(orders,payment),recentOrders:()=>orders.recent()}
+async function studioSales(){
+ const totals=Object.create(null)
+ for(let start=0;;start+=500){
+  const {data,error}=await cloud.client.from('chermo_v2_orders')
+   .select('amount,chermo_v2_payments!inner(token),chermo_v2_drafts!inner(listing:body->>listing,template:body->>template)')
+   .eq('mode','razorpay_live').order('token').range(start,start+499)
+  if(error)throw Error('Sales unavailable')
+  for(const order of data){
+   const gift=order.chermo_v2_drafts
+   const s=totals[gift.listing||gift.template||'the-locker']??={paid:0,gross:0}
+   s.paid++;s.gross+=Number(order.amount)
+  }
+  if(data.length<500)return totals
+ }
+}
+return {handle,studioSales,onCaptured:payment=>completePayment(orders,payment),recentOrders:()=>orders.recent()}
 }
 
-export async function catalogueQuote(neon,code,slug='the-locker'){
-  check(Object.hasOwn(templates,slug),'Unknown template.',409)
+export async function catalogueQuote(neon,code,slug='the-locker',studio=false){
+  check(Object.hasOwn(templates,slug)||studio&&typeof slug==='string'&&slugPattern.test(slug),'Unknown template.',409)
   const {rows:[template]}=await neon.query("SELECT id,price FROM templates WHERE slug=$1 AND is_enabled=1",[slug])
   check(template&&Number.isSafeInteger(Number(template.price))&&Number(template.price)>=1,'This template is currently unavailable.',409)
   const coupon=String(code||'').trim().toUpperCase()

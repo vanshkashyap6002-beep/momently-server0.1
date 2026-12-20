@@ -76,7 +76,7 @@ export function cloudSessions(authClient,port,hosted=false){
     const key=randomBytes(32).toString('hex')
     const edition=typeof next==='string'&&next.match(/^\/edit\?template=([a-z0-9-]+)$/)?.[1]
     const target=typeof next==='string'&&(/^\/edit(?:\?id=[a-f0-9-]{36})?$/.test(next)||
-      (edition&&Object.hasOwn(templates,edition)))?next:'/my-gifts'
+      (edition&&(Object.hasOwn(templates,edition)||/^studio-[a-f0-9-]{36}$/.test(edition)||process.env.CHERMO_STUDIO_ENABLED==='1'&&edition.length<=120)))?next:'/my-gifts'
     pending.set(key,{client,target,until:Date.now()+300000})
     res.setHeader('Set-Cookie',flowCookie+'='+key+'; HttpOnly; SameSite=Lax; Path=/; Max-Age=300'+secure)
     return {url:data.url}

@@ -5,7 +5,7 @@ const derive=promisify(scrypt)
 export function requireThat(ok,message,status=400){
   if(!ok)throw Object.assign(Error(message),{status})
 }
-export function accounts(db,port,media,cloud){
+export function accounts(db,port,media,cloud,custom,resolveListing){
   db?.exec('CREATE TABLE IF NOT EXISTS buyers (email TEXT PRIMARY KEY,salt TEXT,hash BLOB);'+
     'CREATE TABLE IF NOT EXISTS sessions (sid TEXT PRIMARY KEY, email TEXT, expires INTEGER);'+
     'CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY,owner TEXT,body TEXT,rev INTEGER,changed INTEGER);'+
@@ -54,9 +54,17 @@ export function accounts(db,port,media,cloud){
     const previous=existing?JSON.parse(existing.body):null
     let gift={...previous,...patch}
     const template=gift.template??'the-locker'
-    requireThat(typeof template==='string'&&Object.hasOwn(templates,template),'Unknown template.')
+    if(resolveListing){
+      const listing=gift.listing??template
+      requireThat(typeof listing==='string'&&listing.length<=120,'Invalid listing.')
+      if(existing)requireThat(listing===(previous.listing??template),'Cannot change the listing.',409)
+      else requireThat(template===await resolveListing(listing),'The design changed. Reopen the demo.',409)
+    }
+    const design=custom&&await custom(template,!existing&&!resolveListing)
+    requireThat(typeof template==='string'&&(design||Object.hasOwn(templates,template)),'Unknown template.')
     requireThat(!existing||template===(previous.template??'the-locker'),'Start a new draft to switch templates.',409)
-    const keys=['template','name','date','cake','message','closing','photos','captions','music','musicName','slug','samples']
+    const keys=design?['template','fields','photos','music','musicName','samples','captions','name','slug']:['template','name','date','cake','message','closing','photos','captions','music','musicName','slug','samples']
+    if(resolveListing)keys.push('listing')
     requireThat(Object.keys(gift).every(k=>keys.includes(k))&&typeof gift.samples==='boolean'
       &&typeof gift.musicName==='string'&&gift.musicName.length<=255&&typeof gift.slug==='string'&&gift.slug.length<=52,'Invalid fields.')
     const changedMedia=!existing||'photos' in patch||'music' in patch
@@ -74,7 +82,7 @@ export function accounts(db,port,media,cloud){
       if(typeof gift[field]==='string'&&!gift[field].trim()&&gift[field].length<=24)filled[field]='.'
     }
     if(filled.date==='')filled.date='2000-01-01'
-    requireThat(validGift(filled),'Please check the draft fields.')
+    requireThat(design?design.validate(filled):validGift(filled),'Please check the draft fields.')
     requireThat(Buffer.byteLength(JSON.stringify(gift))<26*1024*1024,'Choose smaller files (19 MB combined).')
     const body=JSON.stringify(media&&changedMedia?await media.store(email,gift,previous):gift)
     if(cloud)return cloud.commit(email,existing,JSON.parse(body))

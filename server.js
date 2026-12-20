@@ -78,6 +78,20 @@ app.use(
   express.raw({ type: "application/json" })
 );
 
+if (process.env.CHERMO_STUDIO_ENABLED === "1" && process.env.V2_ENABLED === "1") {
+  const { requireAdmin } = require("./middleware/adminAuth");
+  const router = express.Router();
+  const ready = import("./v2/studio/index.mjs").then(({ mountStudio }) =>
+    mountStudio(router, requireAdmin, "https://www.chermo.in", undefined, {
+      db: require("./lib/db"), publisher: require("./lib/triggerDeployment").publisher,
+      sales: () => app.locals.studioSales()
+    })
+  );
+  app.post("/api/admin/studio", async (req, res, next) => {
+    try { await ready; router(req, res, next); }
+    catch { res.sendStatus(503); }
+  });
+}
 require("./v2/mount")(app);
 app.use(express.json({ limit: "2mb" }));
 

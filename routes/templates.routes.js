@@ -7,6 +7,8 @@ const {
 } = require("../middleware/adminAuth");
 
 const router = express.Router();
+const studio = typeof process !== "undefined" && process.env.CHERMO_STUDIO_ENABLED === "1" && process.env.V2_ENABLED === "1";
+const archiveGuard = studio ? " AND NOT COALESCE((SELECT archived FROM studio_releases r WHERE r.template_id=templates.id ORDER BY revision DESC LIMIT 1),false)" : "";
 const { publisher } = require("../lib/triggerDeployment");
 
 // --------------------------------------------------
@@ -17,6 +19,7 @@ function toPublicTemplate(row) {
   return {
     id: row.id,
     slug: row.slug,
+    ...(row.studio_design ? {studioDesign:row.studio_design} : {}),
     name: row.name,
     occasion: row.occasion,
     theme: row.theme,
@@ -144,12 +147,13 @@ router.get("/", async (_req, res) => {
         "shortDescription",
         description,
         is_enabled,
+        ${studio ? "(SELECT design_key FROM studio_releases WHERE template_id=templates.id ORDER BY revision DESC LIMIT 1) AS studio_design," : ""}
         created_at, (SELECT max(c.percent) FROM coupon_templates ct JOIN coupon_campaigns c ON c.id=ct.coupon_id
           WHERE ct.template_id=templates.id AND c.auto_apply AND NOT c.archived AND NOT c.paused
           AND c.starts_at<=statement_timestamp() AND c.ends_at>statement_timestamp()
           AND templates.price::bigint*(100-c.percent)>=100) AS offer_percent
       FROM templates
-      WHERE is_enabled = 1
+      WHERE is_enabled = 1 ${archiveGuard}
       ORDER BY created_at DESC
       `
     );
@@ -435,7 +439,7 @@ router.put(
             `
             UPDATE templates
             SET is_enabled = $1
-            WHERE id = $2
+            WHERE id = $2 ${archiveGuard}
             RETURNING
               id,
               slug,
@@ -557,7 +561,7 @@ router.put(
             "shortDescription" = $11,
             description = $12,
             is_enabled = $13
-          WHERE id = $14
+          WHERE id = $14 ${archiveGuard} ${studio ? "AND slug = $1" : ""}
           RETURNING
             id,
             slug,

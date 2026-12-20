@@ -20,7 +20,7 @@ async function initialize() {
   const {ownerNotification} = await import('./owner-email.mjs');
   cloud.notifyPublished = ownerNotification(cloud.client, require('../lib/mailer').sendMemoryPublishedEmail);
   return createLocker({
-    env, gateway, cloud, neon: require('../lib/db'),
+    env, gateway, cloud, studio:process.env.CHERMO_STUDIO_ENABLED==='1', neon: require('../lib/db'),
     location: {hosted:true, origin:site, port:443}
   });
 }
@@ -32,6 +32,7 @@ module.exports = function mount(app, load = initialize) {
     if (!ready) ready = load().catch(error => { ready = null; throw error; });
     return ready;
   }
+  app.locals.studioSales = async () => (await locker()).studioSales();
   app.locals.lockerCaptured = async payment => (await locker()).onCaptured(payment);
   app.get('/api/admin/locker-orders', require('../middleware/adminAuth').requireAdmin, async (req,res) => {
     res.setHeader('Cache-Control','private, no-store');
