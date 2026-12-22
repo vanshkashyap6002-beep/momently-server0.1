@@ -575,8 +575,12 @@ router.post("/webhook", async (req, res) => {
     }
 
     /*
-     * We currently act on payment.captured.
+     * Handle verified refund events as well as captured payments.
      */
+    if (event.event === "refund.processed" && req.app.locals.partnerRefund) {
+      await req.app.locals.partnerRefund(event.payload?.refund?.entity)
+      return res.json({ok:true})
+    }
     if (
       event.event === "payment.captured"
     ) {

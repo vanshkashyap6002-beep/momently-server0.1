@@ -35,7 +35,7 @@ export function gatewayConfig(env){
   return {real,id,secret}
 }
 
-export function cloudOrders(client,bucket,test,real=false,notifyPublished){
+export function cloudOrders(client,bucket,test,real=false,notifyPublished,partners){
   const mode=real?'razorpay_live':test?'razorpay_test':'simulation'
   const table=()=>client.from('chermo_v2_orders')
   const payments=()=>client.from('chermo_v2_payments')
@@ -48,7 +48,7 @@ export function cloudOrders(client,bucket,test,real=false,notifyPublished){
     const row=read(await table().select('*,chermo_v2_payments(token)').eq('mode',mode).eq(column,value).maybeSingle())
     if(!row)return null
     const {chermo_v2_payments:payment,...order}=row
-    return {...order,paid:Array.isArray(payment)?payment.length>0:!!payment}
+    return {...order,paid:order.amount===0&&order.live?true:Array.isArray(payment)?payment.length>0:!!payment}
   }
   async function snapshot(token,rev,body){
     const object='published/'+token+'-'+rev+'.json'
@@ -81,6 +81,7 @@ export function cloudOrders(client,bucket,test,real=false,notifyPublished){
       const prior=read(await payments().select('payment_id').eq('token',token).maybeSingle())
       check(prior?.payment_id===payment_id,'Payment needs review. Do not pay again.',409)
     }else read({error})
+    if(partners)await partners.settle(order,payment_id).catch(()=>console.warn('Referral needs reconciliation'))
   }
   async function publish(order){
     check(order.paid,'Payment pending.',409)

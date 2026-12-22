@@ -6,6 +6,7 @@ async function initialize() {
   const {gatewayConfig} = await import('./orders.mjs');
   const {createLocker} = await import('./runtime.mjs');
   const env = {
+    CHERMO_PARTNERS_ENABLED:process.env.CHERMO_PARTNERS_ENABLED,
     V2_SUPABASE_URL: process.env.V2_SUPABASE_URL,
     V2_SUPABASE_PUBLISHABLE_KEY: process.env.V2_SUPABASE_PUBLISHABLE_KEY,
     V2_SUPABASE_SECRET_KEY: process.env.V2_SUPABASE_SECRET_KEY,

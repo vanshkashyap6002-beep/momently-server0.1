@@ -1,3 +1,4 @@
+import {promotions} from './partners.mjs'
 import {imported,design,validate,recipient} from './studio/index.mjs'
 import {resolveListing} from './studio/management.mjs'
 import {storage} from './studio/index.mjs'
@@ -17,12 +18,13 @@ import {validGift,renderGift,slugPattern,templates} from './gift.mjs'
 export async function createLocker({cloud,db,env,location,gateway,catalogue=[],neon,studio=false,studioStorage}){
 const {real,id,secret}=gateway
 const {hosted,host,port,origin}=location
+const partners=neon&&env.CHERMO_PARTNERS_ENABLED==='1'?promotions(neon):null
 const trial=lockerTrial(env.V2_LOCKER_TRIAL,hosted,real)
 const bucket=cloud?.bucket
 const sessions=cloud?cloudSessions(cloud.authClient,port,hosted):null
 const root=hosted?fileURLToPath(new URL('./public',import.meta.url)):resolve('dist')
 
-const orders=cloud?cloudOrders(cloud.client,bucket,!!id,real,cloud.notifyPublished):null
+const orders=cloud?cloudOrders(cloud.client,bucket,!!id,real,cloud.notifyPublished,partners):null
 const purchase=orders?async draft=>{
   const order=await orders.purchase(draft)
   if(order?.live&&order.paid)order.sharePath=giftPath(order,hosted)
@@ -51,11 +53,19 @@ if(drafts&&db){
   }
 }
 
-async function quote(code,buyer,draft){
+async function quote(code,buyer,draft,email){
   const saved=draft?JSON.parse((await account.mine(buyer,draft)).body):{}
   const slug=saved.listing??saved.template??'the-locker'
   if(!resolver&&imported(slug))check(await custom(slug,true),'Design unavailable.',409)
-  if(neon)return catalogueQuote(neon,code,slug,studio)
+  if(neon){
+    const q=await catalogueQuote(neon,code,slug,studio)
+    if(partners&&code&&draft&&email&&q.message){
+      const key=String(code).trim().toUpperCase()
+      if(await partners.pass(key,slug,buyer,email))
+        return {original:q.original,code:key,payable:0,free:true,coupons:true,real}
+    }
+    return q
+  }
   const locker=catalogue.find(t=>t.slug===slug)
   check(locker,'Template unavailable.',409)
   if(real){
@@ -101,7 +111,7 @@ function limit(key,max){
   check(++entry.count<=max,'Too many attempts. Please wait a few minutes.',429)
 }
 setInterval(()=>{for(const [k,v] of attempts)if(v.until<=Date.now())attempts.delete(k)},600000).unref()
-async function checkout(buyer,input){
+async function checkout(buyer,input,req,email){
   check(!real||input.confirmLive===true,'Reload and confirm the live checkout.',409)
   const row=await account.open(buyer,input.id)
   const order=await purchase(row.id)
@@ -121,12 +131,30 @@ async function checkout(buyer,input){
     try{return await publish({...order,snapshot:row.body,rev:row.rev})}
     finally{creating.delete(row.id)}
   }
-  const q=await quote(input.code,buyer,row.id)
+  const q=await quote(input.code,buyer,row.id,email)
   if(hosted)check(env.RAZORPAY_WEBHOOK_SECRET?.trim(),'Checkout is temporarily unavailable. Your draft is saved.',503)
   check(!env.V2_LOCKER_TRIAL||q.trial,'Private test expired or wrong account or draft. No new order created.',409)
   check(!q.message&&input.amount===q.payable,'Refresh your offer before continuing.',409)
   check(!db?.prepare('SELECT 1 FROM gifts WHERE slug=?').get(gift.slug),'Link already taken.',409)
   const token=randomUUID()
+  const context={token,slug:gift.listing??gift.template??'the-locker',buyer,email,amount:q.payable,code:q.code}
+  if(q.free){
+    await partners.reserve(context)
+    let free
+    try{
+      if(orders)free=await orders.reserve({draft:row.id,token,slug:gift.slug,snapshot:row.body,rev:row.rev,amount:0,coupon:q.code})
+      else{
+        db.prepare('INSERT INTO purchases(draft,token,slug,snapshot,rev,amount) VALUES (?,?,?,?,?,0)').run(row.id,token,gift.slug,row.body,row.rev)
+        free={...purchase(row.id),coupon:q.code}
+      }
+    }catch(e){
+      // Only release on a definitive rejected insert, never after a network timeout.
+      if(!orders||e.status===409||e.status===503&&e.message.startsWith('Gift snapshot'))await neon.query("DELETE FROM partner_ledger WHERE token=$1 AND state='reserved'",[token])
+      throw e
+    }
+    return recover(free)
+  }
+  if(partners&&(q.code||req.headers.cookie?.includes('ch_visit=')))await partners.attribute(req,context).catch(()=>console.warn('Partner attribution unavailable'))
   if(orders){
     const reserved=await orders.reserve({draft:row.id,token,slug:gift.slug,snapshot:row.body,rev:row.rev,amount:q.payable,coupon:q.code||null})
     return paymentInfo(id?await prepareGateway(reserved):reserved)
@@ -174,6 +202,12 @@ async function publish(order){
 }
 async function recover(order,receipt){
   if(order.live)return {link:giftPath(order,hosted)}
+  if(order.amount===0){
+    check(partners,'Free publishing is unavailable. No payment required.',503)
+    await partners.settle(order)
+    if(db&&!orders)db.prepare('UPDATE purchases SET paid=1 WHERE token=?').run(order.token)
+    return publish({...order,paid:true})
+  }
   if(!order.paid){
     let paymentId
     if(id){
@@ -197,6 +231,7 @@ async function recover(order,receipt){
     if(orders)await orders.record(order,paymentId)
     else db.prepare('UPDATE purchases SET paid=1 WHERE token=?').run(order.token)
   }
+  if(partners&&!orders)await partners.settle(order,'sim_'+order.token)
   return publish({...order,paid:1})
 }
 const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webp':'image/webp','.mp4':'video/mp4','.woff2':'font/woff2','.jpg':'image/jpeg','.png':'image/png','.svg':'image/svg+xml','.ico':'image/x-icon'}
@@ -245,6 +280,11 @@ async function handle(req,res){
       if(buyer&&p==='/api/status')limit('status:'+buyer,30)
       const input=await read(req)
       check(input&&typeof input==='object'&&!Array.isArray(input),'Invalid request.')
+      if(partners&&p==='/api/visit'){
+        limit('visit:'+req.socket.remoteAddress,120)
+        await partners.visit(req,res,input.ref,hosted)
+        return json({ok:true})
+      }
       if(cloud?.google&&p==='/api/google')return json(await sessions.beginGoogle(res,origin,input.next))
       if(cloud&&p==='/api/recovery'){
         limit('recover:'+String(input.email||'').trim().toLowerCase().slice(0,254),3)
@@ -261,7 +301,11 @@ async function handle(req,res){
         return json(await orders.customLink(draft,input,hosted))
       }
       if(p==='/api/save')return json(await account.save(buyer,input))
-      if(p==='/api/order')return json(await checkout(buyer,input))
+      if(p==='/api/quote'){
+        limit('quote:'+buyer,30)
+        return json({...await quote(input.code,buyer,input.id,identity?.email||buyer),cloud:!!bucket,razor:!!id})
+      }
+      if(p==='/api/order')return json(await checkout(buyer,input,req,identity?.email||buyer))
       if(p==='/api/finish'||p==='/api/status'){
         const order=await purchase((await account.mine(buyer,input.id)).id)
         check(order,'Checkout missing.',404)
@@ -281,7 +325,7 @@ async function handle(req,res){
         order:o?{live:o.live,paid:o.paid,slug:o.slug,sharePath:o.sharePath,rev:o.rev,amount:o.amount,razor:!!id,real}:null})
     }
     if(p==='/api/quote'&&neon){check(buyer,'Please sign in.',401);limit('quote:'+buyer,30)}
-    if(p==='/api/quote')return json({...await quote(u.searchParams.get('code'),buyer,u.searchParams.get('id')),cloud:!!bucket,razor:!!id})
+    if(p==='/api/quote')return json({postQuote:true,...await quote(u.searchParams.get('code'),buyer,u.searchParams.get('id')),cloud:!!bucket,razor:!!id})
     if(p.startsWith('/m/')){
       const row=orders?await recipientFor(p,orders,hosted):db.prepare('SELECT object,snapshot AS body FROM purchases WHERE slug=? AND live=1').get(p.slice(3))
         ||db.prepare('SELECT token,body FROM gifts WHERE slug=? AND published=1').get(p.slice(3))

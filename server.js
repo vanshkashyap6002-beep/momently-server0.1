@@ -105,6 +105,17 @@ app.use("/api/orders", ordersRoutes);
 app.use("/api/media", mediaRoutes);
 app.use("/api/payment", paymentRoutes);
 app.use("/api/memory", memoryRoutes);
+if(process.env.CHERMO_PARTNERS_ENABLED==='1' && process.env.CHERMO_STUDIO_ENABLED==='1' && process.env.V2_ENABLED==='1'){
+  const routes=express.Router()
+  const ready=import('./v2/partners.mjs').then(({mountPartners})=>{
+    mountPartners(routes,require('./middleware/adminAuth').requireAdmin,'https://www.chermo.in',require('./lib/db'))
+    app.locals.partnerRefund=routes.locals.partnerRefund
+  })
+  routes.locals={}
+  app.all('/api/admin/partners',async(req,res,next)=>{
+    try{await ready;routes(req,res,next)}catch{res.sendStatus(503)}
+  })
+}
 app.use("/api/admin/coupons", require("./routes/coupons.routes"));
 app.use("/api/admin", adminRoutes);
 app.use("/api/profile", profileRoutes);

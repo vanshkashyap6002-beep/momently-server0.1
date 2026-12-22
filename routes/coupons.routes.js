@@ -51,6 +51,8 @@ async function save(req, res, next) {
       await client.query(`UPDATE coupon_campaigns SET ${commands[body.action]}, revision=revision+1 WHERE id=$1`, [id]);
     } else {
       const { code, ids } = campaign(body);
+      if (process.env.CHERMO_PARTNERS_ENABLED === '1' && (await client.query('SELECT 1 FROM private_passes WHERE code=$1',[code])).rowCount)
+        fail(409, 'This code is already used by a private gift.');
       const args = [id, code, body.percent, body.startsAt, body.endsAt, body.autoApply === true];
       if (req.params.id) {
         await client.query("UPDATE coupon_campaigns SET code=$2,percent=$3,starts_at=$4,ends_at=$5,auto_apply=$6,revision=revision+1 WHERE id=$1", args);
